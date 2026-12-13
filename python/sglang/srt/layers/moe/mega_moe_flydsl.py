@@ -19,6 +19,10 @@ from sglang.srt.layers.dp_attention import (
     get_dp_global_num_tokens,
     get_is_extend_in_batch,
 )
+from sglang.srt.layers.moe.mega_moe_dsv4_router import (
+    dsv4_mega_route,
+    mega_prequant_inputs,
+)
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.runtime_context import get_flags, get_parallel
@@ -119,6 +123,11 @@ def _select_mtpr(forward_batch: ForwardBatch | None) -> int:
         return decode_mtpr
     # is_extend_in_batch is max-reduced over the DP group.
     return mtpr if get_is_extend_in_batch() else decode_mtpr
+
+
+def _use_dsv4_mega_router() -> bool:
+    # gfx1250 dispatch has no pad-id sentinel and its own quant
+    return not _is_gfx1250 and envs.SGLANG_HIP_DSV4_MEGA_MOE_ROUTER.get()
 
 
 def _ep_rank_world():
@@ -404,7 +413,20 @@ def _run_mega_routed(
     hidden_size = moe.config.hidden_size
     topk = moe.config.num_experts_per_tok + moe.num_fused_shared_experts
     experts = moe.experts.num_experts
-    if num_tokens:
+    selected_mtpr = _select_mtpr(forward_batch)
+    route = None
+    if num_tokens and _use_dsv4_mega_router():
+        route = dsv4_mega_route(
+            moe,
+            hidden_states,
+            input_ids_global,
+            quantize=selected_mtpr == _decode_mtpr(),
+        )
+    if route is not None:
+        x_in = hidden_states
+        topk_ids = route.topk_ids
+        topk_weights = route.topk_weights
+    elif num_tokens:
         router_logits = moe.gate(hidden_states, forward_batch=forward_batch)
         topk_kwargs = {"input_ids": input_ids_global} if moe.is_hash else {}
         topk_output = moe.topk(
@@ -453,7 +475,6 @@ def _run_mega_routed(
             )
             topk_weights = hidden_states.new_zeros((1, topk), dtype=torch.float32)
 
-    selected_mtpr = _select_mtpr(forward_batch)
     x_in = x_in.contiguous()
     topk_ids = topk_ids.contiguous()
     topk_weights = topk_weights.contiguous()
@@ -495,9 +516,17 @@ def _run_mega_routed(
             mtpr=selected_mtpr,
         )
         _swap_layer_weights(mega, moe.experts)
-        output = mega.forward(x_in, topk_weights, topk_ids, slice_output=False)[
-            :num_tokens
-        ]
+        prequant = (
+            mega_prequant_inputs(mega, route, num_tokens) if route is not None else None
+        )
+        if prequant is not None:
+            output = mega.forward_prequant(
+                *prequant, topk_weights, topk_ids, slice_output=False
+            )[:num_tokens]
+        else:
+            output = mega.forward(x_in, topk_weights, topk_ids, slice_output=False)[
+                :num_tokens
+            ]
 
     if not moe.routed_scaling_factor_fused_in_topk:
         output.mul_(moe.routed_scaling_factor)
