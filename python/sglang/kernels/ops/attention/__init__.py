@@ -317,6 +317,23 @@ for _mod, _fn, _backend, _device in [
         )
     )
 del _mod, _fn, _backend, _device
+# gfx950 DeepSeek-V4 attention block (srt/layers/attention/dsv4/hip_attn_block.py).
+register_kernel(
+    KernelSpec(
+        op="attention.dsv4_fused_qkv_a_reduce_q_norm_quant",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.dsv4.q_front_fused_hip:fused_qkv_a_reduce_q_norm_quant",
+        capabilities=frozenset({CapabilityRequirement.HIP}),
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="attention.dsv4_compress_forward_bf16in",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.dsv4.compress:compress_forward_bf16in",
+        capabilities=frozenset({CapabilityRequirement.HIP}),
+    )
+)
 # Called through ops.attention.kda_fused_decode_gfx950, which checks for gfx950.
 register_kernel(
     KernelSpec(

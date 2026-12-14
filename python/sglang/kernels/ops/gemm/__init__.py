@@ -547,6 +547,17 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+# gfx950 DeepSeek-V4 attention block-fp8 GEMM variants over aiter (bit-equal to its dispatch).
+for _fn in ("wqkv_a_split_k_partials", "prefill_tile_gemm"):
+    register_kernel(
+        KernelSpec(
+            op=f"gemm.dsv4_attn_{_fn}",
+            backend=KernelBackend.AITER,
+            target=f"sglang.kernels.ops.gemm.dsv4_attn_blockscale_hip:{_fn}",
+            capabilities=frozenset({CapabilityRequirement.HIP}),
+        )
+    )
+del _fn
 register_kernel(
     KernelSpec(
         op="gemm.hopper_bf16_gemv",
