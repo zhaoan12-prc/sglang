@@ -1018,6 +1018,8 @@ class MqaAttentionBase(nn.Module):
     # Class-level defaults for subclasses that read them without running __init__.
     wo_a_fp8: bool = False
     wo_a_fp8_block128: bool = False
+    # wo_a.weight holds the gfx950 (16, 16) shuffle (SGLANG_HIP_DSV4_O_PROJ_GEMM).
+    wo_a_preshuffled: bool = False
     use_mega_attention: bool = False
     # ROCm q_norm state, read by _normalize_q_lora through _hip.q_norm_for_wq_b.
     # __init__ resolves it from the quant config on HIP.
@@ -3108,6 +3110,7 @@ class MQALayer(MqaAttentionBase):
                 *o,
                 self.wo_a.weight.view(G, self.o_lora_rank, -1),
                 self.wo_a.weight_scale_inv.data,
+                preshuffled=self.wo_a_preshuffled,
             )
         elif (
             self.wo_a_fp8
@@ -3128,8 +3131,10 @@ class MQALayer(MqaAttentionBase):
                 G,
                 self.wo_a.weight.view(G, self.o_lora_rank, -1),
                 self.wo_a.weight_scale_inv.data,
+                preshuffled=self.wo_a_preshuffled,
             )
         else:
+            assert not self.wo_a_preshuffled
             fuse_mxfp8_quant = (
                 self.use_flashinfer_mxfp8_wo_b and not get_forward().sp_active
             )
@@ -5481,6 +5486,9 @@ class DeepseekV4ForCausalLM(
                 attn.wo_a.weight.data = weight.view(G * R, D)
                 attn.wo_a.weight_scale_inv.data = scale
                 attn.wo_a.weight_scale_inv.format_ue8m0 = True
+                if attn.wo_a_preshuffled:
+                    # a reload wrote the row-major checkpoint weight back
+                    _hip.shuffle_wo_a_(attn.wo_a.weight.data)
                 continue
 
             raw_scale = attn.wo_a.weight_scale_inv.data.view(G, R // 128, D // 128)
