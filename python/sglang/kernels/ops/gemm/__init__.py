@@ -890,3 +890,20 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+
+
+# DeepSeek-V4 gfx950 attention projections, bound per layer at load by
+# srt/models/deepseek_common/amd/deepseek_v4_attn_proj_gfx950.py; each returns None (the
+# caller's aiter chain) outside its tuned rows.
+for _op, _backend, _target in (
+    ("dsv4_wqkv_a_gemm", KernelBackend.TRITON, "dsv4_wqkv_a_gfx950:wqkv_a_gemm"),
+):
+    register_kernel(
+        KernelSpec(
+            op=f"gemm.{_op}",
+            backend=_backend,
+            target=f"sglang.kernels.ops.gemm.{_target}",
+            capabilities=frozenset({CapabilityRequirement.HIP}),
+        )
+    )
+del _op, _backend, _target
