@@ -1376,6 +1376,12 @@ class Envs:
     # launch, which on the fixed-slot decode instance also MXFP8-quantizes the MoE input for
     # MegaMoEV2.forward_prequant (layers/moe/mega_moe_dsv4_router.py). Routing is bit-equal.
     SGLANG_HIP_DSV4_MEGA_MOE_ROUTER = EnvBool(False)
+    # DeepSeek-V4 MoE block on aiter MegaMoE (gfx950 a8w4, layers/moe/mega_moe_dsv4_block.py):
+    # the decode shared expert runs inside the MegaMoE Stage1 / Stage2 launches, with tuned
+    # per-bucket launch configs, and prefill gets its own launch configs and an MXFP8 shared
+    # expert. Implies SGLANG_HIP_DSV4_MEGA_MOE_ROUTER. Falls back to the stock path where its
+    # kernels cannot load (e.g. another FlyDSL).
+    SGLANG_HIP_DSV4_MEGA_MOE_BLOCK = EnvBool(False)
     # Above 8192 tokens of context, aiter's non-static workspace is large enough
     # that mem_fraction_static is scaled by 0.85 to leave room for it. Set this to
     # honor an explicitly passed --mem-fraction-static instead. Off by default:

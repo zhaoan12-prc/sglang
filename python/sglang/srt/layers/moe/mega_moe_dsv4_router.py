@@ -59,15 +59,20 @@ def dsv4_mega_route(
     input_ids_global: Optional[torch.Tensor],
     *,
     quantize: bool,
+    quant_out: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> Optional[MegaRoute]:
     """The fused router front for one MegaMoE call, or None for the stock chain. quantize:
-    the call runs on the fixed-slot instance, so also hand it the quantized input."""
+    the call runs on the fixed-slot instance, so also hand it the quantized input (into the
+    leading rows of ``quant_out`` if given)."""
     if not _supported_moe(moe, hidden_states):
         return None
     quantize = quantize and _can_quantize(hidden_states)
+    quant_out = quant_out if quantize else None
     if moe.is_hash:
-        return _hash_route(moe, hidden_states, input_ids_global, quantize=quantize)
-    return _topk_route(moe, hidden_states, quantize=quantize)
+        return _hash_route(
+            moe, hidden_states, input_ids_global, quantize=quantize, quant_out=quant_out
+        )
+    return _topk_route(moe, hidden_states, quantize=quantize, quant_out=quant_out)
 
 
 def mega_prequant_inputs(mega, route: MegaRoute, num_tokens: int):
@@ -211,7 +216,11 @@ def _use_gate_partials(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool:
 
 
 def _topk_route(
-    moe: DeepseekV2MoE, hidden_states: torch.Tensor, *, quantize: bool
+    moe: DeepseekV2MoE,
+    hidden_states: torch.Tensor,
+    *,
+    quantize: bool,
+    quant_out=None,
 ) -> Optional[MegaRoute]:
     topk = moe.topk
     if not _topk_supported(topk):
@@ -243,6 +252,7 @@ def _topk_route(
         pad_weights=not topk_module._skip_hip_pad_mask,
         quantize=quantize,
         record_ids=record_ids,
+        quant_out=quant_out,
     )
     if inputs.load_buffer is not None:
         # Padded rows hold pad ids, out of the buffer's range, so they are not counted.
@@ -287,6 +297,7 @@ def _hash_route(
     input_ids: Optional[torch.Tensor],
     *,
     quantize: bool,
+    quant_out=None,
 ) -> Optional[MegaRoute]:
     topk = moe.topk
     if not _hash_supported(topk, input_ids, hidden_states.shape[0]):
@@ -307,6 +318,7 @@ def _hash_route(
         dispatch_map=inputs.dispatch_map,
         quantize=quantize,
         record_ids=_record_ids_needed(inputs.num_token_non_padded),
+        quant_out=quant_out,
     )
     _record(ids, recorder_ids)
     return MegaRoute(

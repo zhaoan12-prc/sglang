@@ -472,18 +472,27 @@ def _hash_block(num_tokens: int) -> Tuple[int, int]:
     return 64, 4
 
 
-def _quant_outputs(x: Optional[torch.Tensor], num_tokens: int):
+def _quant_outputs(x: Optional[torch.Tensor], num_tokens: int, out=None):
     """(a1, a1_scale, n_groups, n_programs): aiter's MXFP8 layout, fp8 e4m3 [M, K] and
-    e8m0 bytes [M, K / 32]."""
+    e8m0 bytes [M, K / 32]; written into the first M rows of ``out`` (a1, a1_scale) if given."""
     if x is None:
         return None, None, 0, 0
     assert x.dtype == torch.bfloat16 and x.is_contiguous()
     assert x.shape[0] == num_tokens and x.shape[1] % _MX_GROUP == 0
     hidden = x.shape[1]
-    a1 = torch.empty((num_tokens, hidden), dtype=torch.float8_e4m3fn, device=x.device)
-    a1_scale = torch.empty(
-        (num_tokens, hidden // _MX_GROUP), dtype=torch.uint8, device=x.device
-    )
+    if out is not None:
+        a1, a1_scale = out[0][:num_tokens], out[1][:num_tokens]
+        assert a1.dtype == torch.float8_e4m3fn and a1.shape == (num_tokens, hidden)
+        assert a1_scale.dtype == torch.uint8
+        assert a1_scale.shape == (num_tokens, hidden // _MX_GROUP)
+        assert a1.is_contiguous() and a1_scale.is_contiguous()
+    else:
+        a1 = torch.empty(
+            (num_tokens, hidden), dtype=torch.float8_e4m3fn, device=x.device
+        )
+        a1_scale = torch.empty(
+            (num_tokens, hidden // _MX_GROUP), dtype=torch.uint8, device=x.device
+        )
     n_groups = num_tokens * (hidden // _MX_GROUP)
     return a1, a1_scale, n_groups, triton.cdiv(n_groups, _QUANT_GROUPS_PER_PROGRAM)
 
@@ -513,6 +522,7 @@ def dsv4_mega_route_quant(
     pad_weights: bool = True,
     quantize: bool = False,
     record_ids: bool = False,
+    quant_out: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ):
     """aiter ``topk_gating(..., renormalize=True, score_func="sqrtsoftplus")`` on bf16
     logits [M, 384], then the EPLB static map, padded rows (>= num_token_non_padded) set
@@ -523,7 +533,8 @@ def dsv4_mega_route_quant(
     ids the stock chain hands the EPLB recorder (padded rows as mapped expert 0).
 
     Returns (router_logits, weights fp32 [M, topk], ids int32 [M, topk], a1, a1_scale,
-    recorder_ids); the last three are None when not requested."""
+    recorder_ids); the last three are None when not requested. ``quant_out`` (fp8 [>= M, K],
+    uint8 [>= M, K / 32], row-contiguous) receives the quant instead of new tensors."""
     assert 0 < topk <= _MAX_TOPK
     assert correction_bias.shape == (DSV4_NUM_ROUTED_EXPERTS,)
     assert correction_bias.is_contiguous()
@@ -551,7 +562,7 @@ def dsv4_mega_route_quant(
     ids = torch.empty((num_tokens, topk), dtype=torch.int32, device=device)
     rec = torch.empty_like(ids) if record_ids else None
     a1, a1_scale, n_groups, n_quant = _quant_outputs(
-        hidden_states if quantize else None, num_tokens
+        hidden_states if quantize else None, num_tokens, quant_out
     )
     n_route = triton.cdiv(num_tokens, block_r)
     _route_kernel[(n_route + n_quant,)](
@@ -631,6 +642,7 @@ def dsv4_mega_hash_route_quant(
     dispatch_map: Optional[torch.Tensor] = None,
     quantize: bool = False,
     record_ids: bool = False,
+    quant_out: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ):
     """Hash-layer routing (``hash_topk_triton`` with no shared slot: ids tid2eid[input_ids],
     weights sqrt(softplus) renormalized to 1) with the same EPLB map / pad / quant epilogue as
@@ -651,7 +663,7 @@ def dsv4_mega_hash_route_quant(
     ids = torch.empty((num_tokens, topk), dtype=torch.int32, device=device)
     rec = torch.empty_like(ids) if record_ids else None
     a1, a1_scale, n_groups, n_quant = _quant_outputs(
-        hidden_states if quantize else None, num_tokens
+        hidden_states if quantize else None, num_tokens, quant_out
     )
     block_r, num_warps = _hash_block(num_tokens)
     n_route = triton.cdiv(num_tokens, block_r)

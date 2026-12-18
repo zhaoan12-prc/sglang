@@ -127,7 +127,13 @@ def _select_mtpr(forward_batch: ForwardBatch | None) -> int:
 
 def _use_dsv4_mega_router() -> bool:
     # gfx1250 dispatch has no pad-id sentinel and its own quant
-    return not _is_gfx1250 and envs.SGLANG_HIP_DSV4_MEGA_MOE_ROUTER.get()
+    return not _is_gfx1250 and (
+        envs.SGLANG_HIP_DSV4_MEGA_MOE_ROUTER.get() or _use_dsv4_mega_block()
+    )
+
+
+def _use_dsv4_mega_block() -> bool:
+    return not _is_gfx1250 and envs.SGLANG_HIP_DSV4_MEGA_MOE_BLOCK.get()
 
 
 def _ep_rank_world():
@@ -370,14 +376,21 @@ def forward_mega_moe(
     input_ids_global: torch.Tensor | None = None,
 ) -> torch.Tensor:
     num_tokens = hidden_states.shape[0]
+    use_block = _use_dsv4_mega_block()
+    if use_block and num_tokens:
+        output = _forward_dsv4_block_decode(
+            moe, hidden_states, forward_batch, input_ids_global
+        )
+        if output is not None:
+            return output
     overlap = _should_overlap_shared_and_routed(moe, num_tokens)
     if overlap:
         current_stream = torch.cuda.current_stream()
         moe.alt_stream.wait_stream(current_stream)
-        shared_output = moe._forward_shared_experts(hidden_states)
+        shared_output = _forward_shared_experts(moe, hidden_states, use_block)
         stream_context = torch.cuda.stream(moe.alt_stream)
     else:
-        shared_output = moe._forward_shared_experts(hidden_states)
+        shared_output = _forward_shared_experts(moe, hidden_states, use_block)
         stream_context = nullcontext()
 
     with stream_context:
@@ -387,6 +400,37 @@ def forward_mega_moe(
     if shared_output is not None:
         output.add_(shared_output)
     return output
+
+
+def _forward_shared_experts(moe, hidden_states, use_block: bool):
+    if use_block:
+        from sglang.srt.layers.moe.mega_moe_dsv4_block import prefill_shared_experts
+
+        output = prefill_shared_experts(moe, hidden_states)
+        if output is not None:
+            return output
+    return moe._forward_shared_experts(hidden_states)
+
+
+def _forward_dsv4_block_decode(moe, hidden_states, forward_batch, input_ids_global):
+    """The fused decode MoE block (shared expert inside MegaMoE), or None."""
+    selected_mtpr = _select_mtpr(forward_batch)
+    if selected_mtpr != _decode_mtpr():
+        return None
+    from sglang.srt.layers.moe.mega_moe_dsv4_block import forward_fused_decode
+
+    mega = _get_or_build_mega_moe(
+        moe.experts,
+        model_dim=moe.config.hidden_size,
+        inter_dim=moe.config.moe_intermediate_size,
+        experts=moe.experts.num_experts,
+        topk=moe.config.num_experts_per_tok + moe.num_fused_shared_experts,
+        quant=envs.SGLANG_AMD_FLYDSL_MEGA_QUANT.get() or "a8w4",
+        swiglu_limit=float(getattr(moe.config, "swiglu_limit", 0.0) or 0.0),
+        mtpr=selected_mtpr,
+    )
+    _swap_layer_weights(mega, moe.experts)
+    return forward_fused_decode(moe, mega, hidden_states, input_ids_global)
 
 
 def _should_overlap_shared_and_routed(
@@ -519,14 +563,22 @@ def _run_mega_routed(
         prequant = (
             mega_prequant_inputs(mega, route, num_tokens) if route is not None else None
         )
+        output = None
         if prequant is not None:
             output = mega.forward_prequant(
                 *prequant, topk_weights, topk_ids, slice_output=False
-            )[:num_tokens]
-        else:
-            output = mega.forward(x_in, topk_weights, topk_ids, slice_output=False)[
-                :num_tokens
-            ]
+            )
+        elif num_tokens and _use_dsv4_mega_block():
+            from sglang.srt.layers.moe.mega_moe_dsv4_block import (
+                prefill_mega_forward,
+            )
+
+            output = prefill_mega_forward(
+                mega, x_in, topk_weights, topk_ids, is_hash=bool(moe.is_hash)
+            )
+        if output is None:
+            output = mega.forward(x_in, topk_weights, topk_ids, slice_output=False)
+        output = output[:num_tokens]
 
     if not moe.routed_scaling_factor_fused_in_topk:
         output.mul_(moe.routed_scaling_factor)

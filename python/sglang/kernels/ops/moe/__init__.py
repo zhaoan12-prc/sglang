@@ -239,6 +239,19 @@ for _fn in ("dsv4_mega_route_quant", "dsv4_mega_hash_route_quant"):
         module="rocm_dsv4_mega_route",
     )
 del _fn
+# DeepSeek-V4 MegaMoE Stage1 / Stage2 with the shared expert fused (aiter ROCm 7.2 FlyDSL)
+for _mod, _fn in (
+    ("mega_moe_stage1", "run_mega_moe_stage1"),
+    ("mega_moe_stage1", "run_mega_moe_stage1_bundle"),
+    ("mega_moe_stage2", "run_mega_moe_stage2"),
+):
+    register_op(
+        f"moe.dsv4_{_fn}",
+        KernelBackend.FLYDSL,
+        spec.HIP_ONLY,
+        target=f"sglang.kernels.ops.moe.dsv4_mega_moe_gfx950.{_mod}:{_fn}",
+    )
+del _mod, _fn
 
 # Muse Spark routing, built per layer: inventoried through its class methods.
 register_cuda_fused_op(
